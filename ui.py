@@ -62,8 +62,12 @@ def task_data(output, private=None, detail=None):
                 task[key] = file.read_text() if file.is_file() else "Not generated yet."
             return task
         tasks.append(task)
+    profile = state.get("repository_profile") or read_json(output / "repository.json")
     return {"tasks": tasks, "calls": state.get("calls", 0), "model": state.get("model"),
-            "reasoning_policy": state.get("reasoning_policy", {}), "base_commit": BASE_COMMIT}
+            "backend": state.get("backend", "codex"),
+            "reasoning_policy": state.get("reasoning_policy", {}),
+            "repository_name": profile.get("name", "click" if state.get("base_commit") == BASE_COMMIT else ""),
+            "base_commit": state.get("base_commit", profile.get("base_commit"))}
 
 
 def artifact_tree(output, private=None):
@@ -71,7 +75,7 @@ def artifact_tree(output, private=None):
     if private:
         roots["candidates"] = private / "candidates"
     names = {
-        "generation-plan.json", "run.json", "validation-summary.json", "validation-summary.csv",
+        "generation-plan.json", "run.json", "repository.json", "validation-summary.json", "validation-summary.csv",
         "Dockerfile", "docker-compose.yaml", "baseline.log", "baseline.xml", "provenance.json",
         "instruction.md", "task.toml", "solution.patch", "solve.sh", "test_feature.py", "test.sh",
         "verify.py", "fail_to_pass.json", "pass_to_pass.json", "validation.json", "mutation.json",
@@ -105,25 +109,39 @@ def artifact_tree(output, private=None):
     return nodes, files
 
 
-def make_server(repo, output, port):
+def make_server(repo, output, port, scope=None):
     configured_output = output
     private = ROOT / ".work/runs" / digest(str(output.resolve()))[:16]
     state = {"running": False, "exit_code": None, "started_at": None, "events": []}
     lock = threading.Lock()
     process = None
 
-    def execute(resume):
+    def execute(resume, backend, model, api_key):
         nonlocal process
         command = [sys.executable, "-u", str(ROOT / "factory.py"), "generate",
                    "--repo", str(repo), "--output", str(output)]
         if resume:
             command.append("--resume")
+        if scope:
+            command += ["--scope", scope]
+        command += ["--backend", backend]
+        if model:
+            command += ["--model", model]
+        if backend == "openai":
+            command.append("--api-key-stdin")
         state["events"].append({"recorded_at": time.time(), "text": "$ factory.py generate" + (" --resume" if resume else "")})
         try:
             process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       stdin=subprocess.PIPE if backend == "openai" else subprocess.DEVNULL,
+                                       env={key: value for key, value in os.environ.items() if key != "OPENAI_API_KEY"},
                                        text=True, start_new_session=True, bufsize=1)
+            if backend == "openai":
+                process.stdin.write(api_key + "\n")
+                process.stdin.close()
             for line in process.stdout:
                 line = line.rstrip().replace(str(ROOT), ".")
+                if api_key:
+                    line = line.replace(api_key, "[redacted]")
                 if "private diagnostic:" in line:
                     line = line.split("private diagnostic:")[0] + "private diagnostic retained locally."
                 state["events"].append({"recorded_at": time.time(), "text": line})
@@ -210,13 +228,23 @@ def make_server(repo, output, port):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 100:
+                if not 0 < length <= 8192:
                     raise ValueError()
                 body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict) or set(body) != {"resume"} or type(body["resume"]) is not bool:
+                if not isinstance(body, dict) or set(body) - {"resume", "backend", "model", "api_key"} or type(body.get("resume")) is not bool:
+                    raise ValueError()
+                backend, model, api_key = body.get("backend", "codex"), body.get("model", ""), body.get("api_key", "")
+                if backend not in ("codex", "openai") or not isinstance(model, str) or not isinstance(api_key, str):
+                    raise ValueError()
+                model, api_key = model.strip(), api_key.strip()
+                if model and (not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", model) or model.startswith("sk-")):
+                    raise ValueError()
+                if backend == "openai" and (not model or not re.fullmatch(r"[!-~]{1,4096}", api_key)):
+                    raise ValueError()
+                if backend == "codex" and api_key:
                     raise ValueError()
             except ValueError:
-                self.respond(400, {"error": "Expected a resume boolean."})
+                self.respond(400, {"error": "Choose a generation mode. OpenAI API mode requires a model ID and API key; resume must be a boolean."})
                 return
             with lock:
                 if state["running"]:
@@ -226,7 +254,7 @@ def make_server(repo, output, port):
                     output = configured_output.with_name(configured_output.name + "-" + time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1000000:06d}")
                     private = ROOT / ".work/runs" / digest(str(output.resolve()))[:16]
                 state.update(running=True, exit_code=None, started_at=time.time(), events=[])
-                threading.Thread(target=execute, args=(body["resume"],), daemon=True).start()
+                threading.Thread(target=execute, args=(body["resume"], backend, model, api_key), daemon=True).start()
             self.respond(202, {"started": True})
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -242,8 +270,8 @@ def make_server(repo, output, port):
     return server, stop
 
 
-def serve_ui(repo, output, port):
-    server, stop = make_server(repo, output, port)
+def serve_ui(repo, output, port, scope=None):
+    server, stop = make_server(repo, output, port, scope)
     click.echo(f"Coding Task Factory: http://127.0.0.1:{server.server_port}")
     click.echo(f"Generation output: {output}. Open the UI and choose Start generation.")
     try:

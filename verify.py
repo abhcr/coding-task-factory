@@ -35,16 +35,16 @@ def run_suite(name, arguments, output):
 
 def main():
     os.chdir("/app")
-    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-    os.environ["PYTHONPATH"] = "/app/src"
+    profile_path = Path("/tests/repository.json")
+    profile = json.loads(profile_path.read_text()) if profile_path.exists() else {"test_path": "tests"}
     output = Path("/logs/verifier")
     output.mkdir(parents=True, exist_ok=True)
     interfaces = sorted(path.name for path in Path("/sys/class/net").iterdir())
     (output / "isolation.json").write_text(json.dumps({"network_interfaces": interfaces}) + "\n")
     if interfaces != ["lo"]:
         raise RuntimeError("Task container must have only the loopback network interface.")
-    feature = Path("tests/test_factory_feature.py")
-    regression = run_suite("regression", ["tests", f"--ignore={feature}"], output)
+    feature = Path(profile["test_path"]) / "test_factory_feature.py"
+    regression = run_suite("regression", [profile["test_path"], f"--ignore={feature}"], output)
     shutil.copyfile("/tests/test_feature.py", feature)
     features = run_suite("feature", [str(feature)], output)
     regression_ok = (
